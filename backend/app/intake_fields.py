@@ -276,18 +276,31 @@ class ReceiptInput(Intake):
         default=None,
     )
     field_5: str | None = Field(
-        alias='登记编号',
+        alias='签收导入凭证',
         default=None,
+        description='由回单导入生成，回执用于说明哪些件已交给退货处理',
     )
     field_6: str | None = Field(
-        alias='负责人',
+        alias='已交退配件号',
         default=None,
     )
     field_7: str | None = Field(
-        alias='生效版本',
+        alias='已办退配件号',
         default=None,
     )
     field_8: str | None = Field(
+        alias='登记编号',
+        default=None,
+    )
+    field_9: str | None = Field(
+        alias='负责人',
+        default=None,
+    )
+    field_10: str | None = Field(
+        alias='生效版本',
+        default=None,
+    )
+    field_11: str | None = Field(
         alias='备注说明',
         default=None,
     )
@@ -564,18 +577,33 @@ class ReturnGoodsInput(Intake):
         default=None,
     )
     field_5: str | None = Field(
+        alias='签收导入凭证',
+        default=None,
+        description='使用签收导入凭证登记退货时，用于校验可退件及退货原因',
+    )
+    field_6: str | None = Field(
+        alias='退配件号',
+        default=None,
+        description='凭证中已交给退货经办并确认接收的拒收件号，多个用逗号分隔',
+    )
+    field_7: str | None = Field(
+        alias='经办人',
+        default=None,
+        description='退货经办本人，须为该凭证已确认接收的退货经办',
+    )
+    field_8: str | None = Field(
         alias='登记编号',
         default=None,
     )
-    field_6: str | None = Field(
+    field_9: str | None = Field(
         alias='负责人',
         default=None,
     )
-    field_7: str | None = Field(
+    field_10: str | None = Field(
         alias='生效版本',
         default=None,
     )
-    field_8: str | None = Field(
+    field_11: str | None = Field(
         alias='备注说明',
         default=None,
     )

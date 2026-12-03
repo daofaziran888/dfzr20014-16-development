@@ -18,6 +18,7 @@ from app.services.cargo_audit import CargoAuditService
 from app.services.insurance import InsuranceService
 from app.services.contract_ship import ContractShipService
 from app.services.return_goods import ReturnGoodsService
+from app.services.receipt_import import ReceiptImportService
 from app.services.performance import PerformanceService
 from app.services.urge import UrgeService
 
@@ -38,6 +39,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "insurance": InsuranceService(),
     "contract_ship": ContractShipService(),
     "return_goods": ReturnGoodsService(),
+    "receipt_import": ReceiptImportService(),
     "performance": PerformanceService(),
     "urge": UrgeService(),
 }

@@ -542,6 +542,7 @@ class TestServicesRealDB(unittest.TestCase):
         from app.services.insurance import InsuranceService
         from app.services.contract_ship import ContractShipService
         from app.services.return_goods import ReturnGoodsService
+        from app.services.receipt_import import ReceiptImportService
         from app.services.performance import PerformanceService
         from app.services.urge import UrgeService
 
@@ -550,9 +551,181 @@ class TestServicesRealDB(unittest.TestCase):
             DispatchService(), WaybillService(), TrackingService(), ReceiptService(),
             IncidentService(), SettlementService(), RatingService(), RouteService(),
             CargoAuditService(), InsuranceService(), ContractShipService(),
-            ReturnGoodsService(), PerformanceService(), UrgeService(),
+            ReturnGoodsService(), ReceiptImportService(), PerformanceService(), UrgeService(),
         ]
         for svc in services:
             self.assertTrue(hasattr(svc, "ACTION_RULES"))
             self.assertTrue(hasattr(svc, "LIST_FIELDS"))
             self.assertTrue(len(svc.LIST_FIELDS) > 3)
+
+    # ── 仓库批量交货回单导入 ──
+
+    def _warehouse_file(self, warehouse="武汉仓", rows=None):
+        rows = rows if rows is not None else self._signed_rows(20)
+        return rows
+
+    @staticmethod
+    def _signed_rows(count, warehouse="武汉仓", waybill="1"):
+        return [
+            {
+                "行号": str(i + 1), "运单号": waybill, "件号": f"J{i + 1:03d}",
+                "货名": "钢材卷板", "仓库": warehouse, "结果": "已签收",
+            }
+            for i in range(count)
+        ]
+
+    def test_receipt_import_groups_by_original_waybill(self):
+        from app.services.receipt_import import (
+            PENDING, REJECTED, SIGNED, ReceiptImportService, ReceiptImportError,
+        )
+        rows = self._signed_rows(20)
+        rows[4]["结果"] = "待核"
+        rows[9]["结果"] = "拒收"
+        rows[9]["原因"] = "错货拒收"
+        rows[16]["结果"] = "未交货"
+        svc = ReceiptImportService()
+        batch = svc.import_file(
+            warehouse="武汉仓", receiver="刘建", waybill_no="1", rows=rows,
+            filename="武汉仓-运单1-签收.csv",
+        )
+        self.assertEqual(batch["文件件数"], 20)
+        self.assertEqual(batch["有效签收件数"], 17)
+        self.assertEqual(batch["待核件数"], 1)
+        self.assertEqual(batch["拒收件数"], 1)
+        self.assertEqual(batch["未关联行数"], 1)
+        self.assertEqual(batch["status"], "导入核对")
+        unlinked = batch["未关联行"][0]
+        self.assertEqual(unlinked["行号"], "17")
+        self.assertIn("不能签收后再按未交货登记", unlinked["业务原因"])
+
+        same_piece = self._signed_rows(2)
+        same_piece[0]["件号"] = "J001"
+        same_piece[1]["件号"] = "J001"
+        same_piece[1]["结果"] = "拒收"
+        with self.assertRaises(ReceiptImportError):
+            svc.import_file(warehouse="武汉仓", receiver="刘建", waybill_no="1", rows=same_piece)
+
+    def test_receipt_import_replay_and_other_warehouse(self):
+        from app.services.receipt_import import ReceiptImportError, ReceiptImportService
+        svc = ReceiptImportService()
+        batch = svc.import_file(
+            warehouse="武汉仓", receiver="刘建", waybill_no="1",
+            rows=self._signed_rows(2),
+        )
+        svc.complete(batch["id"], "刘建")
+        replay = svc.import_file(
+            warehouse="武汉仓", receiver="刘建", waybill_no="1",
+            rows=self._signed_rows(2),
+        )
+        self.assertEqual(replay["有效签收件数"], 0)
+        self.assertEqual(len(replay["已结案重传"]), 2)
+        self.assertIn("重传不会重新确认", replay["已结案重传"][0]["说明"])
+
+        other = self._signed_rows(1, warehouse="成都仓")
+        with self.assertRaises(ReceiptImportError):
+            svc.import_file(warehouse="武汉仓", receiver="刘建", waybill_no="1", rows=other)
+        other_waybill = self._signed_rows(1, waybill="2")
+        with self.assertRaises(ReceiptImportError):
+            svc.import_file(warehouse="武汉仓", receiver="刘建", waybill_no="1", rows=other_waybill)
+        with self.assertRaises(ReceiptImportError):
+            svc.import_file(warehouse="武汉仓", receiver="陈芳", waybill_no="1", rows=self._signed_rows(1))
+
+    def test_receipt_import_correction_completion_and_return(self):
+        from app.services.receipt_import import ReceiptImportError, ReceiptImportService
+        from app.services.return_goods import ReturnGoodsService
+        from app.store import store
+        rows = self._signed_rows(20)
+        svc = ReceiptImportService()
+        batch = svc.import_file(
+            warehouse="武汉仓", receiver="刘建", waybill_no="1", rows=rows,
+        )
+        self.assertEqual(batch["有效签收件数"], 20)
+
+        svc.correct_rejections(batch["id"], ["J003", "J010", "J017"], "错货拒收", "刘建")
+        batch = svc.get_batch(batch["id"])
+        self.assertEqual(batch["有效签收件数"], 17)
+        self.assertEqual(batch["拒收件号"], "J003、J010、J017")
+        self.assertEqual(len(batch["现场更正"]), 3)
+
+        timing = svc.eligibility(batch["id"])
+        self.assertEqual(timing["待确认人"], "刘建")
+        self.assertFalse(all(item["现在可办理退货"] for item in timing["件"]))
+
+        batch = svc.complete(batch["id"], "刘建")
+        self.assertEqual(batch["status"], "签收完成")
+        receipt = store.find("receipt", int(batch["签收回执编号"].split("-")[-1]))
+        self.assertIn("J003、J010、J017", receipt["备注说明"])
+        self.assertIn("有效签收17件", receipt["备注说明"])
+
+        batch = svc.handoff(batch["id"], "刘建", "王退")
+        timing = svc.eligibility(batch["id"])
+        self.assertEqual(timing["待确认人"], "王退")
+        self.assertFalse(any(item["现在可办理退货"] for item in timing["件"]))
+
+        entry, missing = ReturnGoodsService().create_entry({
+            "原运单号": "1", "退货原因": "规格错误", "退货数量": 3,
+            "签收导入凭证": batch["登记编号"], "退配件号": "J003,J010,J017",
+            "经办人": "王退",
+        })
+        self.assertIsNone(entry)
+        self.assertIn("尚未确认接收", missing[0])
+
+        batch = svc.accept(batch["id"], "王退")
+        timing = svc.eligibility(batch["id"])
+        self.assertTrue(all(item["现在可办理退货"] for item in timing["件"]))
+
+        entry, missing = ReturnGoodsService().create_entry({
+            "原运单号": "1", "退货原因": "运输损坏", "退货数量": 3,
+            "签收导入凭证": batch["登记编号"], "退配件号": "J003,J010,J017",
+            "经办人": "王退",
+        })
+        self.assertIsNone(entry)
+        self.assertIn("运输损坏", missing[0])
+
+        entry, missing = ReturnGoodsService().create_entry({
+            "原运单号": "1", "退货原因": "规格错误", "退货数量": 1,
+            "签收导入凭证": batch["登记编号"], "退配件号": "J003,J010,J017",
+            "经办人": "王退",
+        })
+        self.assertIsNone(entry)
+        self.assertIn("不一致", missing[0])
+
+        entry, missing = ReturnGoodsService().create_entry({
+            "原运单号": "1", "退货原因": "规格错误", "退货数量": 3,
+            "签收导入凭证": batch["登记编号"], "退配件号": "J003,J010,J017",
+            "经办人": "王退",
+        })
+        self.assertIsNotNone(entry)
+        self.assertEqual(missing, [])
+        rsvc = ReturnGoodsService()
+        rsvc.run_action(entry["id"], "处理退货")
+        batch = svc.get_batch(batch["id"])
+        self.assertEqual(batch["status"], "已办退货")
+        receipt = store.find("receipt", int(batch["签收回执编号"].split("-")[-1]))
+        self.assertIn("J003、J010、J017", receipt["已办退配件号"])
+        self.assertIn("J003、J010、J017", receipt["已交退配件号"])
+        receipt = store.find("receipt", int(batch["签收回执编号"].split("-")[-1]))
+        self.assertIn("J003、J010、J017", receipt["已办退配件号"])
+
+    def test_receipt_import_rejects_signed_piece_for_return(self):
+        from app.services.receipt_import import ReceiptImportService
+        from app.services.return_goods import ReturnGoodsService
+        from app.store import store
+        rows = self._signed_rows(3)
+        rows[0]["结果"] = "拒收"
+        rows[0]["原因"] = "错货拒收"
+        svc = ReceiptImportService()
+        batch = svc.import_file(
+            warehouse="武汉仓", receiver="刘建", waybill_no="1", rows=rows,
+        )
+        svc.complete(batch["id"], "刘建")
+        batch = svc.handoff(batch["id"], "刘建", "王退")
+        batch = svc.accept(batch["id"], "王退")
+        entry, missing = ReturnGoodsService().create_entry({
+            "原运单号": "1", "退货原因": "规格错误", "退货数量": 1,
+            "签收导入凭证": batch["登记编号"], "退配件号": "J002", "经办人": "王退",
+        })
+        self.assertIsNone(entry)
+        self.assertIn("有效签收", missing[0])
+        now_pieces = store.find("receipt", int(batch["签收回执编号"].split("-")[-1]))
+        self.assertIn("J001", now_pieces["已交退配件号"])
